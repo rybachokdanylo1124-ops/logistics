@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+    <meta charset="UTF-8">
+    <title>АСУ "РЕСУРС" | TACTICAL OPS</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <script src="https://cdn.socket.io/4.7.2/socket.io.min.js"></script>
+    <style>body { background: #020617; color: #e2e8f0; overflow: hidden; font-family: sans-serif; } #map { position: absolute; inset: 0; z-index: 0; background: #0f172a; }</style>
+</head>
+<body>
+    <div id="map"></div>
+    
+    <!-- UI -->
+    <div class="absolute left-0 top-0 w-[400px] h-full bg-slate-900/95 border-r border-slate-700 flex flex-col z-10 p-4 shadow-xl">
+        <div class="border-b border-slate-700 pb-4 mb-4">
+            <h1 class="text-2xl font-black text-sky-500 flex gap-2"><i data-lucide="shield"></i> АСУ "РЕСУРС"</h1>
+            <div id="conn-status" class="text-xs font-bold text-yellow-500 mt-1">З'ЄДНАННЯ...</div>
+        </div>
+        
+        <div class="flex-1 overflow-y-auto space-y-2" id="orders-list"></div>
+
+        <div class="border-t border-slate-700 pt-4 mt-4">
+            <h3 class="text-xs font-bold text-slate-400 mb-2">ОПЕРАТИВНИЙ КОНТРОЛЬ</h3>
+            <div class="grid grid-cols-3 gap-2">
+                <button onclick="setTool('artillery')" class="p-2 bg-slate-800 border border-slate-600 rounded hover:border-red-500 text-xs font-bold text-slate-300 transition-colors" id="btn-art">ОБСТРІЛ</button>
+                <button onclick="setTool('drg')" class="p-2 bg-slate-800 border border-slate-600 rounded hover:border-orange-500 text-xs font-bold text-slate-300 transition-colors" id="btn-drg">ДРГ</button>
+                <button onclick="clearThreats()" class="p-2 bg-slate-800 border border-slate-600 rounded hover:border-white text-xs font-bold text-slate-300 transition-colors">СКИДАННЯ</button>
+            </div>
+            <div id="tool-hint" class="text-[10px] text-center mt-2 text-slate-500 h-4"></div>
+        </div>
+    </div>
+
+    <!-- HUD -->
+    <div class="absolute top-4 right-4 w-72 bg-slate-900/90 border border-slate-700 rounded-xl p-4 z-10 shadow-2xl backdrop-blur-md">
+        <div class="flex justify-between items-center border-b border-slate-700 pb-2 mb-2">
+            <span class="text-xs font-bold text-slate-400">МАРШРУТНИЙ ЛИСТ</span>
+            <div id="loader" class="hidden w-4 h-4 border-2 border-sky-500 border-t-transparent rounded-full animate-spin"></div>
+        </div>
+        <div class="space-y-2">
+            <div class="flex justify-between"><span class="text-xs text-slate-500">Дистанція</span><span id="m-dist" class="font-mono font-bold">0.0 km</span></div>
+            <div class="flex justify-between"><span class="text-xs text-slate-500">ПММ</span><span id="m-fuel" class="font-mono font-bold text-yellow-400">0.0 L</span></div>
+            <div class="flex justify-between"><span class="text-xs text-slate-500">Ризик</span><span id="m-risk" class="font-bold text-green-500">LOW</span></div>
+        </div>
+    </div>
+
+    <script>
+        const HOST = window.location.hostname;
+        const API = `http://${HOST}:3000/api/calculate`;
+        const WS = `http://${HOST}:3002`;
+        const HUB = [48.4542, 36.4364]; // Петропавлівка
+        
+        const ORDERS = [
+            { id: 'O1', name: 'Покровськ (Північ)', coords: [48.301, 37.165] },
+            { id: 'O2', name: 'Покровськ (Центр)', coords: [48.281, 37.181] },
+            { id: 'O3', name: 'Покровськ (Захід)', coords: [48.275, 37.145] }
+        ];
+
+        let map, layers = {}, state = { active: null, threats: [], tool: null };
+        let loadTimer = null;
+
+        window.onload = () => {
+            initMap();
+            renderOrders();
+            connectSocket();
+            lucide.createIcons();
+        };
+
+        function initMap() {
+            map = L.map('map', { zoomControl: false }).setView([48.35, 36.8], 11);
+            L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', { maxZoom: 18 }).addTo(map);
+            
+            layers.route = L.layerGroup().addTo(map);
+            layers.threats = L.layerGroup().addTo(map);
+            layers.markers = L.layerGroup().addTo(map);
+            
+            const hubIcon = L.divIcon({ html: '<div class="w-4 h-4 bg-blue-600 border-2 border-white rounded-sm shadow-lg"></div>', className: '' });
+            L.marker(HUB, { icon: hubIcon }).addTo(layers.markers).bindTooltip("HUB");
+            
+            map.on('click', e => {
+                if(!state.tool) return;
+                const radius = state.tool === 'artillery' ? 2500 : 1200;
+                const color = state.tool === 'artillery' ? '#ef4444' : '#f97316';
+                
+                const t = { lat: e.latlng.lat, lng: e.latlng.lng, radius };
+                state.threats.push(t);
+                
+                L.circle(e.latlng, { radius, color, fillColor: color, fillOpacity: 0.4 }).addTo(layers.threats);
+                calculate();
+            });
+        }
+
+        function renderOrders() {
+            document.getElementById('orders-list').innerHTML = ORDERS.map(o => 
+                `<div onclick="select('${o.id}')" id="ord-${o.id}" class="p-3 bg-slate-800 rounded border border-slate-700 cursor-pointer hover:border-sky-500 mb-2 transition-all">
+                    <div class="font-bold text-sm text-white">${o.name}</div>
+                    <div class="text-xs text-slate-500">ID: ${o.id}</div>
+                </div>`
+            ).join('');
+        }
+
+        function select(id) {
+            state.active = id;
+            document.querySelectorAll('#orders-list > div').forEach(d => d.classList.remove('border-sky-500', 'bg-slate-700'));
+            document.getElementById(`ord-${id}`).classList.add('border-sky-500', 'bg-slate-700');
+            
+            const o = ORDERS.find(x => x.id === id);
+            
+            // Redraw Markers
+            layers.markers.clearLayers();
+            const hubIcon = L.divIcon({ html: '<div class="w-4 h-4 bg-blue-600 border-2 border-white rounded-sm shadow-lg"></div>', className: '' });
+            L.marker(HUB, { icon: hubIcon }).addTo(layers.markers);
+            
+            const destIcon = L.divIcon({ html: '<div class="w-4 h-4 bg-green-500 border-2 border-white rounded-full shadow-lg animate-pulse"></div>', className: '' });
+            L.marker(o.coords, { icon: destIcon }).addTo(layers.markers).bindTooltip(o.name, { permanent: true, direction: 'top' });
+
+            calculate();
+        }
+
+        function setTool(t) { 
+            state.tool = t; 
+            document.getElementById('map').style.cursor = t ? 'crosshair' : 'grab';
+            document.getElementById('tool-hint').innerText = t ? 'КЛІКНІТЬ НА КАРТІ ДЛЯ ДОДАВАННЯ' : '';
+            
+            ['btn-art', 'btn-drg'].forEach(b => b.classList.remove('bg-sky-900', 'border-sky-500', 'text-sky-400'));
+            if(t) document.getElementById(t==='artillery'?'btn-art':'btn-drg').classList.add('bg-sky-900', 'border-sky-500', 'text-sky-400');
+        }
+        
+        function clearThreats() { 
+            state.threats = []; 
+            layers.threats.clearLayers(); 
+            calculate(); 
+        }
+
+        function connectSocket() {
+            const socket = io(WS);
+            socket.on('connect', () => {
+                document.getElementById('conn-status').innerText = "ONLINE";
+                document.getElementById('conn-status').className = "text-xs font-bold text-green-500 mt-1";
+            });
+            socket.on('plan_update', d => {
+                if(d.taskId !== state.active) return;
+                if(loadTimer) clearTimeout(loadTimer);
+                document.getElementById('loader').classList.add('hidden');
+                
+                layers.route.clearLayers();
+                
+                if(d.path.length > 2) {
+                    const color = d.metrics.risk === 'HIGH' ? '#f59e0b' : (d.metrics.risk === 'BLOCKED' ? '#ef4444' : '#0ea5e9');
+                    L.polyline(d.path, { color, weight: 5, opacity: 0.8 }).addTo(layers.route);
+                    
+                    // Head Animation
+                    const head = L.circleMarker(d.path[0], { radius: 4, color: 'white', fillOpacity: 1 }).addTo(layers.route);
+                } else {
+                    // Blocked line
+                    L.polyline([d.path[0], d.path[d.path.length-1]], { color: '#ef4444', weight: 3, dashArray: '5, 10' }).addTo(layers.route);
+                }
+                
+                document.getElementById('m-dist').innerText = d.metrics.dist.toFixed(1) + ' km';
+                document.getElementById('m-fuel').innerText = d.metrics.fuel.toFixed(1) + ' L';
+                const riskEl = document.getElementById('m-risk');
+                riskEl.innerText = d.metrics.risk;
+                riskEl.className = `font-bold ${d.metrics.risk==='LOW'?'text-green-500':(d.metrics.risk==='MEDIUM'?'text-yellow-500':'text-red-500')}`;
+            });
+        }
+
+        async function calculate() {
+            if(!state.active) return;
+            document.getElementById('loader').classList.remove('hidden');
+            
+            // TIMEOUT PROTECTION (10s)
+            if(loadTimer) clearTimeout(loadTimer);
+            loadTimer = setTimeout(() => {
+                document.getElementById('loader').classList.add('hidden');
+                alert("Сервер перевантажений. Спробуйте спростити маршрут.");
+            }, 10000);
+
+            const o = ORDERS.find(x => x.id === state.active);
+            try {
+                await fetch(API, {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({ id: state.active, start: HUB, end: o.coords, threats: state.threats })
+                });
+            } catch(e) { console.error(e); }
+        }
+    </script>
+</body>
+</html>
